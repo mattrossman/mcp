@@ -1,8 +1,8 @@
 name: Check linked issues on community PRs
 
 on:
-  pull_request_target:
-    types: [opened]
+  pull_request:
+    types: [synchronize]
   workflow_dispatch:
     inputs:
       dry_run:
@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   check:
-    if: github.repository == 'mattrossman/mcp' && (github.event_name == 'pull_request_target' || github.ref == 'refs/heads/main')
+    if: github.repository == 'mattrossman/mcp' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -35,7 +35,7 @@ jobs:
           set -euo pipefail
           repo="repos/$GITHUB_REPOSITORY"
           dry_run=false
-          if [[ "$GITHUB_EVENT_NAME" == pull_request_target ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             numbers="${PR_NUMBER:?}"
           else
             if [[ "$DRY_RUN" != false ]]; then
