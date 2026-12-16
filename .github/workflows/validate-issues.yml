@@ -19,9 +19,6 @@ jobs:
           AUTHOR: ${{ github.event.issue.user.login }}
         run: |
           permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$AUTHOR/permission" --jq .permission)
-          if [[ "$GITHUB_REPOSITORY" == "mattrossman/mcp" && "$AUTHOR" == "mattrossman" ]]; then
-            permission="read"
-          fi
           case "$permission" in
             none|read|triage) echo "community=true" >> "$GITHUB_OUTPUT" ;;
             write|maintain|admin) echo "Skipping maintainer issue" ;;
