@@ -1,0 +1,140 @@
+name: Close community PRs without an assigned issue
+
+on:
+  pull_request_target:
+    types: [opened]
+  issues:
+    types: [assigned]
+permissions:
+  pull-requests: write
+  issues: read
+
+jobs:
+  check:
+    if: >-
+      github.repository == 'mattrossman/mcp' && github.actor == 'mattrossman' &&
+      ((github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'test/assignment-reopen' && github.event.pull_request.number == 8) ||
+      (github.event_name == 'issues' && github.event.issue.number == 7 && github.event.assignee.login == 'mattrossman'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # Never check out or run contributor code with this token.
+      - name: Check GitHub issue links
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          DRY_RUN: true
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ASSIGNEE: ${{ github.event.assignee.login }}
+          COMMENT: |
+            <!-- mcp-requires-assignment -->
+            We closed this PR because we couldn't find a linked issue in this repository assigned to you.
+
+            Please link the issue in your PR description with `Closes #123` and [request assignment](https://github.com/supabase/mcp/blob/main/CONTRIBUTING.md#opening-a-pull-request) on the issue. We'll automatically reopen this PR when a maintainer assigns it to you. If you're already assigned, add the link and ask a maintainer to reopen this PR.
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          if [[ "$GITHUB_EVENT_NAME" == issues ]]; then
+            # Only consider closed PRs from this repo that still link the assigned issue.
+            # shellcheck disable=SC2016 # GraphQL variables are literal.
+            numbers=$(gh api graphql --paginate -F issue="${ISSUE_NUMBER:?}" -f query='
+              query($issue: Int!, $endCursor: String) {
+                repository(owner: "mattrossman", name: "mcp") {
+                  issue(number: $issue) {
+                    closedByPullRequestsReferences(first: 100, after: $endCursor, includeClosedPrs: true) {
+                      pageInfo { hasNextPage endCursor }
+                      nodes { number state author { login } repository { nameWithOwner } }
+                    }
+                  }
+                }
+              }' | jq -r --arg author "${ASSIGNEE:?}" --arg repo "$GITHUB_REPOSITORY" '
+                .data.repository.issue.closedByPullRequestsReferences.nodes[]
+                | select(.number == 8 and .state == "CLOSED" and .author.login == $author and .repository.nameWithOwner == $repo)
+                | .number')
+            for number in $numbers; do
+              # A later manual closure supersedes the bot's original decision.
+              timeline=$(gh api --paginate --slurp "$repo/issues/$number/timeline?per_page=100")
+              if jq -e '
+                add | map(select(.event == "closed" or .event == "reopened" or
+                  (.event == "commented" and .user.login == "github-actions[bot]" and
+                   (.body | startswith("<!-- mcp-requires-assignment -->")))))
+                | .[-2].event == "commented" and .[-1].event == "closed" and
+                  .[-1].actor.login == "github-actions[bot]"
+              ' <<< "$timeline" >/dev/null; then
+                issue=$(gh api "$repo/issues/$ISSUE_NUMBER")
+                if ! jq -e --arg author "$ASSIGNEE" 'any(.assignees[]; .login == $author)' <<< "$issue" >/dev/null; then
+                  continue
+                fi
+                gh pr reopen "$number" -R "$GITHUB_REPOSITORY"
+              fi
+            done
+            exit 0
+          fi
+
+          dry_run=false
+          if [[ "$GITHUB_EVENT_NAME" == pull_request_target ]]; then
+            numbers="${PR_NUMBER:?}"
+          else
+            if [[ "$DRY_RUN" != false ]]; then
+              dry_run=true
+            fi
+            # Collect all pages before closing PRs so page boundaries don't shift.
+            numbers=$(gh api --paginate "$repo/pulls?state=open&per_page=100" --jq '.[].number')
+          fi
+
+          heading="Closed community PRs without an assigned issue"
+          if [[ "$dry_run" == true ]]; then
+            heading="Community PRs that would be closed"
+          fi
+          matches=0
+          failures=()
+
+          check_pr() {
+            local number=$1 pr current author issues issue assignees
+            pr=$(gh api "$repo/pulls/$number") || return 1
+            # A PR may have changed since the sweep started.
+            current=$(gh pr view "$number" -R "$GITHUB_REPOSITORY" --json state,closingIssuesReferences) || return 1
+            jq -e '.state and (.closingIssuesReferences | type == "array")' <<< "$current" >/dev/null || return 1
+            if [[ $(jq -r .state <<< "$current") != OPEN ]]; then
+              return 0
+            fi
+            author=$(jq -er '.user.login' <<< "$pr") || return 1
+            issues=$(jq -r --arg repo "$GITHUB_REPOSITORY" '
+              .closingIssuesReferences[]
+              | select(.repository.owner.login + "/" + .repository.name == $repo)
+              | .number' <<< "$current") || return 1
+            for issue in $issues; do
+              assignees=$(gh api "$repo/issues/$issue" --jq '.assignees') || return 1
+              jq -e 'type == "array"' <<< "$assignees" >/dev/null || return 1
+              if jq -e --arg author "$author" 'any(.[]; .login == $author)' <<< "$assignees" >/dev/null; then
+                return 0
+              fi
+            done
+            if [[ "$dry_run" == false ]]; then
+              gh pr comment "$number" -R "$GITHUB_REPOSITORY" --body "$COMMENT" || return 1
+              gh pr close "$number" -R "$GITHUB_REPOSITORY" || return 1
+            fi
+            if (( matches == 0 )); then
+              echo "## $heading" >> "$GITHUB_STEP_SUMMARY" || return 1
+            fi
+            echo "- $link" >> "$GITHUB_STEP_SUMMARY" || return 1
+            matches=$((matches + 1))
+          }
+
+          while read -r number; do
+            [[ -n "$number" ]] || continue
+            link="[#$number]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/pull/$number)"
+            if ! check_pr "$number"; then
+              echo "::error::Could not process #$number"
+              failures+=("$link")
+            fi
+          done <<< "$numbers"
+          if (( matches == 0 && ${#failures[@]} == 0 )); then
+            echo "No matching PRs found." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if (( ${#failures[@]} )); then
+            echo "## Failed to process" >> "$GITHUB_STEP_SUMMARY"
+            printf -- '- %s\n' "${failures[@]}" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
